@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Face Tracker</title>
+  <style>
+    :root{
+      --bg:#0b0b10; --card:#13141a; --ink:#e9e9f0; --muted:#9aa1ac; --accent:#7c56ff; --good:#35c759; --warn:#ffcc00; --bad:#ff3b30;
+    }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, "Helvetica Neue", Arial, "Apple Color Emoji", "Segoe UI Emoji"; background:radial-gradient(1200px 800px at 100% -10%, #1a1b24 0%, #0b0b10 50%); color:var(--ink); }
+    .wrap { min-height:100svh; display:grid; place-items:center; padding:24px; }
+    .card { width:min(100%,1000px); background:linear-gradient(180deg,#161722,#111219); border:1px solid #1f2130; border-radius:18px; box-shadow: 0 20px 60px rgba(0,0,0,.5); padding:20px; }
+    .top { display:flex; gap:16px; align-items:center; justify-content:space-between; flex-wrap:wrap; }
+    h1 { font-size:clamp(20px,2.6vw,28px); margin:0; letter-spacing:.2px; }
+    .actions { display:flex; gap:10px; flex-wrap:wrap; }
+    button { appearance:none; border:0; padding:10px 14px; border-radius:12px; background:#1d1f2b; color:var(--ink); cursor:pointer; font-weight:600; box-shadow: inset 0 0 0 1px #2a2d40; }
+    button.primary{ background:var(--accent); color:white; box-shadow:none; }
+    button:disabled{ opacity:.6; cursor:not-allowed; }
+    .grid { display:grid; grid-template-columns: 1.2fr .8fr; gap:18px; margin-top:14px; }
+    .stage { position:relative; background:#000; border-radius:14px; overflow:hidden; aspect-ratio:16/10; display:grid; place-items:center; }
+    video, canvas { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
+    video { transform: scaleX(-1); }
+    .hud { position:absolute; left:12px; bottom:12px; background:rgba(0,0,0,.5); padding:10px 12px; border-radius:12px; font-size:14px; backdrop-filter: blur(8px); }
+    .panel { background:#0e1017; border-radius:14px; padding:14px; border:1px solid #1e2131; }
+    .row { display:flex; align-items:center; justify-content:space-between; margin:8px 0; font-size:15px; }
+    .key { color:var(--muted); }
+    .val { font-weight:700; }
+    .meter { height:8px; background:#1b1e2c; border-radius:999px; overflow:hidden; margin-top:6px; }
+    .bar { height:8px; width:0%; background:var(--accent); transition: width .2s ease; }
+    .note { margin-top:10px; color:var(--muted); font-size:12px; }
+    .badge { display:inline-flex; align-items:center; gap:6px; padding:6px 10px; border-radius:999px; background:#151728; border:1px solid #262942; font-size:12px; }
+    .bad { color:var(--bad); }
+    .warn { color:var(--warn); }
+    .good { color:var(--good); }
+    @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div class="top">
+        <h1>🎥 Face Tracker — <span class="badge">Age • Gender • Mood (on‑device)</span></h1>
+        <div class="actions">
+          <button id="btnStart" class="primary">Start Camera</button>
+          <button id="btnStop">Stop</button>
+          <button id="btnFlip">Flip Camera</button>
+        </div>
+      </div>
+      <div class="grid">
+        <div class="stage">
+          <video id="video" playsinline muted></video>
+          <canvas id="overlay"></canvas>
+          <div class="hud" id="hud">Loading models…</div>
+        </div>
+        <div class="panel">
+          <div class="row"><span class="key">Status</span><span class="val" id="status">Idle</span></div>
+          <div class="row"><span class="key">Face Count</span><span class="val" id="faces">0</span></div>
+          <div class="row"><span class="key">Age (±7)</span><span class="val" id="age">—</span></div>
+          <div class="row"><span class="key">Gender</span><span class="val" id="gender">—</span></div>
+          <div class="row"><span class="key">Mood</span><span class="val" id="mood">—</span></div>
+          <div class="row"><span class="key">FPS</span><span class="val" id="fps">0</span></div>
+          <div class="meter"><div class="bar" id="conf"></div></div>
+          <div class="note">Runs entirely in your browser. Works best with good lighting. These are estimates and can be wrong.
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+  const el = (id) => document.getElementById(id);
+  const video = el('video');
+  const canvas = el('overlay');
+  const hud = el('hud');
+  const btnStart = el('btnStart');
+  const btnStop = el('btnStop');
+  const btnFlip = el('btnFlip');
+    const MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model/';
+  let stream = null;
+  let facing = 'user';
+  let running = false;
+  let lastTime = 0, fps = 0;
+
+  async function loadModels(){
+    const t0 = performance.now();
+    await Promise.all([
+      faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
+      faceapi.nets.ageGenderNet.loadFromUri(MODEL_URL),
+      faceapi.nets.faceExpressionNet.loadFromUri(MODEL_URL),
+      faceapi.nets.faceLandmark68TinyNet.loadFromUri(MODEL_URL),
+    ]);
+    hud.textContent = `Models ready in ${Math.round(performance.now()-t0)} ms`;
+  }
+
+  async function startCamera(){
+    try{
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, width: { ideal: 1280 }, height:{ ideal: 720 } }, audio: false });
+      video.srcObject = stream; await video.play();
+      resizeCanvas();
+      running = true; loop();
+      el('status').textContent = 'Running';
+    }catch(err){
+      el('status').innerHTML = 'Camera blocked';
+      hud.innerHTML = `\u26A0\uFE0F ${err.message}`;
+    }
+  }
+
+  function stopCamera(){
+    running = false;
+    if(stream){ stream.getTracks().forEach(t=>t.stop()); stream = null; }
+    video.srcObject = null;
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    el('status').textContent = 'Stopped';
+    el('faces').textContent = '0';
+    el('age').textContent = '—';
+    el('gender').textContent = '—';
+    el('mood').textContent = '—';
+    el('conf').style.width = '0%';
+  }
+
+  function resizeCanvas(){
+    const { videoWidth: w, videoHeight: h } = video;
+    canvas.width = w; canvas.height = h;
+  }
+  window.addEventListener('resize', resizeCanvas);
+  video.addEventListener('loadedmetadata', resizeCanvas);
+
+  function smooth(prev, next, a=0.6){ return prev*(1-a) + next*a; }
+
+  async function loop(){
+    if(!running || video.readyState < 2){ requestAnimationFrame(loop); return; }
+
+    const options = new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 });
+    const result = await faceapi
+      .detectAllFaces(video, options)
+      .withFaceLandmarks(true)
+      .withAgeAndGender()
+      .withFaceExpressions();
+
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+
+    const dims = faceapi.matchDimensions(canvas, video, true);
+    const resized = faceapi.resizeResults(result, dims);
+
+    resized.forEach(det => {
+      const drawBox = new faceapi.draw.DrawBox(det.detection.box, { label: `~${Math.round(det.age)}y • ${det.gender}` });
+      drawBox.draw(canvas);
+      faceapi.draw.drawFaceLandmarks(canvas, [det]);
+    });
+
+    el('faces').textContent = String(resized.length);
+
+    if(resized[0]){
+      const d = resized[0];
+      const age = Math.round(d.age);
+      const gender = d.gender;
+      const expr = Object.entries(d.expressions).sort((a,b)=>b[1]-a[1])[0];
+      const [mood, conf] = expr;
+
+      el('age').textContent = `${age}`;
+      el('gender').textContent = `${gender}`;
+      el('mood').textContent = `${mood}`;
+      const width = Math.min(100, Math.round(conf*100));
+      el('conf').style.width = width + '%';
+      hud.textContent = `Face ~${age}y, ${gender}, mood: ${mood}`;
+    } else {
+      hud.textContent = 'No face detected';
+      el('age').textContent = '—';
+      el('gender').textContent = '—';
+      el('mood').textContent = '—';
+      el('conf').style.width = '0%';
+    }
+
+    const now = performance.now();
+    const dt = now - lastTime; lastTime = now; if(dt>0){ fps = smooth(fps, 1000/dt, .2); }
+    el('fps').textContent = String(Math.round(fps));
+
+    requestAnimationFrame(loop);
+  }
+
+  btnStart.addEventListener('click', async ()=>{
+    btnStart.disabled = true; await startCamera(); btnStart.disabled = false;
+  });
+  btnStop.addEventListener('click', ()=> stopCamera());
+  btnFlip.addEventListener('click', async ()=>{ facing = (facing === 'user') ? 'environment' : 'user'; stopCamera(); await startCamera(); });
+
+  (async ()=>{ await loadModels(); el('status').textContent = 'Ready'; hud.textContent = 'Click Start Camera'; })();
+</script>
+</body>
+</html>
